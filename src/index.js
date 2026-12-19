@@ -1,4 +1,4 @@
-const AGENT = "Shelf (https://github.com/tn3w/Shelf)";
+const AGENT = "Shelf (https://github.com/shelf-books/android)";
 const BOOK_WIDTHS = [160, 320, 640];
 const AUTHOR_WIDTHS = [96, 192];
 const SHARDS = 512;

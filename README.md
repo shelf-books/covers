@@ -1,7 +1,7 @@
 # Shelf covers
 
 A Cloudflare Worker that serves book covers and author photos as small AVIF images to
-[Shelf for Android](https://github.com/tn3w/Shelf). Shelf uses `https://shlf.bid` by
+[Shelf for Android](https://github.com/shelf-books/android). Shelf uses `https://shlf.bid` by
 default; with this Worker you host the images yourself.
 
 | Path | Image |
