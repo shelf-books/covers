@@ -1,3 +1,6 @@
+// Copyright the Shelf contributors
+// SPDX-License-Identifier: MIT
+
 const AGENT = "Shelf (https://github.com/shelf-books/android)";
 const BOOK = { widths: [160, 320, 640], ratio: 1.5 };
 const AUTHOR = { widths: [96, 192], ratio: 1 };

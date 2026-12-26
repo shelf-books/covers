@@ -1,3 +1,6 @@
+// Copyright the Shelf contributors
+// SPDX-License-Identifier: MIT
+
 use catalogue::LANGUAGES;
 use catalogue::reader::{Book, Catalogue, isbn_of};
 use std::collections::HashMap;
