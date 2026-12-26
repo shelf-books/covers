@@ -1,16 +1,22 @@
 const AGENT = "Shelf (https://github.com/shelf-books/android)";
-const BOOK_WIDTHS = [160, 320, 640];
-const AUTHOR_WIDTHS = [96, 192];
+const BOOK = { widths: [160, 320, 640], ratio: 1.5 };
+const AUTHOR = { widths: [96, 192], ratio: 1 };
 const SHARDS = 512;
 const SYNTHETIC = 1e9;
-const MIN_BYTES = 2000;
+const MIN_BYTES = 1000;
+const MAX_BYTES = 8 << 20;
 const MIN_AVIF_BYTES = 700;
 const HEADER_BYTES = 1800;
-const HEAD_START = 400;
-const BETTER_WAIT = 300;
+const MIN_SIDE = 60;
+const MAX_RATIO = 4;
+const MIN_GROWTH = 1.3;
 const SOURCE_TIMEOUT = 6000;
+const SECOND_TRY_WAIT = 1000;
+const ANSWER_WAIT = 8000;
 const FOUND = "public, max-age=31536000, immutable";
-const MISSING = "public, max-age=604800";
+const MISSING = { status: 404, cache: "public, max-age=86400, s-maxage=604800" };
+const NOT_ASKED = { status: 404, cache: "public, max-age=86400" };
+const UNAVAILABLE = { status: 503, cache: "public, max-age=900" };
 const PLACEHOLDERS = new Set([
   "8bf2a9cd37b94da1ed83f086f43a738f1f019deb65cf985e3e0e3c67c1cccfdf",
   "bb49df40d81c350fec267825e160f2c535df58a90e2196e6576095983e5aa36d",
@@ -23,24 +29,44 @@ const PLACEHOLDERS = new Set([
   "064f59cc5c082ad3c25499d4428076fa0ebb38810015ecacd6135b99573e96c7",
 ]);
 const MARC = {
-  cs: "cze", de: "ger", en: "eng", es: "spa", et: "est", fi: "fin", fr: "fre",
-  hi: "hin", it: "ita", ja: "jpn", ko: "kor", lv: "lav", pl: "pol", pt: "por",
-  ru: "rus", sv: "swe", te: "tel", zh: "chi",
+  cs: "cze",
+  de: "ger",
+  en: "eng",
+  es: "spa",
+  et: "est",
+  fi: "fin",
+  fr: "fre",
+  hi: "hin",
+  it: "ita",
+  ja: "jpn",
+  ko: "kor",
+  lv: "lav",
+  pl: "pol",
+  pt: "por",
+  ru: "rus",
+  sv: "swe",
+  te: "tel",
+  zh: "chi",
 };
+
+const OPEN_LIBRARY_ISBN = "https://covers.openlibrary.org/b/isbn/";
 
 function archived(id) {
   const millions = String(Math.floor(id / 1e6)).padStart(4, "0");
   const hundreds = String(Math.floor(id / 1e4) % 100).padStart(2, "0");
   const old = `olcovers${Math.floor(id / 1e4)}`;
-  const path = id < 8e6
-    ? `${old}/${old}-L.zip/${id}-L.jpg`
-    : `l_covers_${millions}/l_covers_${millions}_${hundreds}.zip/` +
-      `${String(id).padStart(10, "0")}-L.jpg`;
+  const path =
+    id < 8e6
+      ? `${old}/${old}-L.zip/${id}-L.jpg`
+      : `l_covers_${millions}/l_covers_${millions}_${hundreds}.zip/` +
+        `${String(id).padStart(10, "0")}-L.jpg`;
   return `https://archive.org/download/${path}`;
 }
 
-const openLibrary = (id) =>
-  [`https://covers.openlibrary.org/b/id/${id}-L.jpg`, archived(id)];
+const openLibrary = (id) => [
+  `https://covers.openlibrary.org/b/id/${id}-L.jpg`,
+  archived(id),
+];
 
 function amazon(isbn) {
   if (!isbn.startsWith("978")) return null;
@@ -51,77 +77,93 @@ function amazon(isbn) {
   return `https://images-na.ssl-images-amazon.com/images/P/${isbn10}.01.L.jpg`;
 }
 
-const isbnCovers = (isbn) => [
-  `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`,
-  `https://books.google.com/books/content?vid=ISBN${isbn}` +
-    "&printsec=frontcover&img=1&zoom=1&fife=w800",
-  amazon(isbn),
-];
+const byIsbn = (isbn) =>
+  [
+    `https://books.google.com/books/content?vid=ISBN${isbn}` +
+      "&printsec=frontcover&img=1&zoom=1&fife=w800",
+    amazon(isbn),
+  ].filter(Boolean);
 
 const LIBRARIES = {
-  d: (key) => `https://portal.dnb.de/opac/mvb/cover?isbn=${key}`,
-  e: (key) => `https://www.digar.ee/arhiiv/nlib-digar:${key}?thumb=1`,
-  i: isbnCovers,
-  b: (key) => `https://bookbites-prod-se.covers.bookbites.com/${key}`,
+  d: (key) => [`https://portal.dnb.de/opac/mvb/cover?isbn=${key}`],
+  e: (key) => [`https://www.digar.ee/arhiiv/nlib-digar:${key}?thumb=1`],
+  i: (key) => [...byIsbn(key), `${OPEN_LIBRARY_ISBN}${key}-L.jpg?default=false`],
+  b: (key) => [`https://bookbites-prod-se.covers.bookbites.com/${key}`],
 };
 
-const catalogueCover = (cover) => /^\d+$/.test(cover)
-  ? openLibrary(+cover)
-  : [LIBRARIES[cover[0]]?.(cover.slice(1))].flat();
+const catalogueCover = (cover) =>
+  /^\d+$/.test(cover)
+    ? openLibrary(+cover)
+    : (LIBRARIES[cover[0]]?.(cover.slice(1)) ?? []);
 
-const get = (url, signal, cacheTtl) => fetch(url, {
-  headers: { "User-Agent": AGENT },
-  signal: AbortSignal.any([signal, AbortSignal.timeout(SOURCE_TIMEOUT)]),
-  cf: { cacheTtl, cacheEverything: true },
-}).catch(() => null);
+async function ask(url) {
+  const response = await fetch(url, {
+    headers: { "User-Agent": AGENT },
+    signal: AbortSignal.timeout(SOURCE_TIMEOUT),
+    cf: { cacheEverything: true },
+  }).catch(() => null);
+  const isRefused = [403, 429].includes(response?.status) || response?.status >= 500;
+  return isRefused ? null : response;
+}
 
 async function sha256(bytes) {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function download(url, signal) {
-  const response = await get(url, signal, 2592000);
-  const type = response?.headers.get("Content-Type") ?? "";
-  if (!response?.ok || !type.startsWith("image/")) return null;
-  const bytes = await response.arrayBuffer().catch(() => null);
-  if (!(bytes?.byteLength >= MIN_BYTES)) return null;
+async function isPlaceholder(bytes) {
   const hashes = await Promise.all([bytes, bytes.slice(0, HEADER_BYTES)].map(sha256));
-  return hashes.some((hash) => PLACEHOLDERS.has(hash)) ? null : bytes;
+  return hashes.some((hash) => PLACEHOLDERS.has(hash));
+}
+
+async function download(env, url) {
+  const response = await ask(url);
+  if (!response) return UNAVAILABLE;
+  const isImage = response.headers.get("Content-Type")?.startsWith("image/");
+  const isTooLarge = response.headers.get("Content-Length") > MAX_BYTES;
+  if (!response.ok || !isImage || isTooLarge) return MISSING;
+
+  const bytes = await response.arrayBuffer().catch(() => null);
+  if (!bytes) return UNAVAILABLE;
+  const isExpectedSize = bytes.byteLength >= MIN_BYTES && bytes.byteLength <= MAX_BYTES;
+  if (!isExpectedSize || (await isPlaceholder(bytes))) return MISSING;
+
+  const size = await env.IMAGES.info(new Response(bytes).body).catch(() => null);
+  if (!size?.width) return MISSING;
+  const { width, height } = size;
+  const [shorter, longer] = [Math.min(width, height), Math.max(width, height)];
+  const isUsable = shorter >= MIN_SIDE && longer <= shorter * MAX_RATIO;
+  return isUsable ? { bytes, width, height } : MISSING;
 }
 
 const delay = (duration) => new Promise((resolve) => setTimeout(resolve, duration));
 
-const firstValid = (downloads) => new Promise((resolve) => {
-  let pending = downloads.length;
-  if (!pending) resolve(null);
-  for (const image of downloads) {
-    image.then((bytes) => (bytes || !--pending) && resolve(bytes));
-  }
-});
-
-async function attempt(tier, previous, signal) {
-  await Promise.race([delay(HEAD_START), previous]);
-  if (signal.aborted) return null;
-  const urls = [...new Set(tier.filter(Boolean))];
-  return firstValid(urls.map((url) => download(url, signal)));
+async function downloadTwice(env, url) {
+  const found = await download(env, url);
+  if (found !== UNAVAILABLE) return found;
+  await delay(SECOND_TRY_WAIT);
+  return download(env, url);
 }
 
-async function first(tiers) {
-  const controller = new AbortController();
-  const started = [];
-  for (const tier of tiers.filter((tier) => tier?.length)) {
-    const previous = started.at(-1) ?? null;
-    started.push(attempt(tier, previous, controller.signal));
+// Open Library allows 100 requests by ISBN in 5 minutes, then refuses all others too.
+async function mayAsk(env, url) {
+  if (!url.startsWith(OPEN_LIBRARY_ISBN)) return true;
+  return (await env.OPEN_LIBRARY_LIMIT.limit({ key: "isbn" })).success;
+}
+
+// Other editions only count if the chosen cover does not exist, not if its source is down.
+async function firstImage(env, groups) {
+  for (const group of groups) {
+    let failure = MISSING;
+    for (const url of group) {
+      if (!(await mayAsk(env, url))) return failure === MISSING ? NOT_ASKED : failure;
+      const found = await downloadTwice(env, url);
+      if (found.bytes) return found;
+      if (found !== MISSING) failure = found;
+    }
+    if (failure !== MISSING) return failure;
   }
-  const deadline = firstValid(started).then(() => delay(BETTER_WAIT));
-  for (const tier of started) {
-    const found = await Promise.race([tier, deadline]);
-    if (!found) continue;
-    controller.abort();
-    return found;
-  }
-  return null;
+  return MISSING;
 }
 
 async function lookup(env, work, language) {
@@ -129,7 +171,7 @@ async function lookup(env, work, language) {
   const url = `https://data/${language}/${work % SHARDS}.tsv`;
   const response = await env.ASSETS.fetch(url);
   if (!response.ok) return null;
-  const text = "\n" + (await response.text());
+  const text = `\n${await response.text()}`;
   const start = text.indexOf(`\n${work}\t`);
   if (start < 0) return null;
   const line = text.slice(start + 1, text.indexOf("\n", start + 1));
@@ -137,94 +179,132 @@ async function lookup(env, work, language) {
   return { cover, isbns: isbns ? isbns.split(",") : [] };
 }
 
-async function editionCandidates(work, language) {
+async function editionSources(work, language) {
   if (work >= SYNTHETIC) return [];
   const url = `https://openlibrary.org/works/OL${work}W/editions.json?limit=200`;
-  const response = await get(url, AbortSignal.timeout(SOURCE_TIMEOUT), 86400);
-  const entries = response?.ok ? (await response.json()).entries ?? [] : [];
+  const response = await ask(url);
+  if (!response) return null;
+
+  const answer = response.ok ? await response.json().catch(() => null) : null;
+  const entries = answer?.entries ?? [];
   const key = `/languages/${MARC[language]}`;
   const local = entries.filter((edition) =>
-    edition.languages?.some((entry) => entry.key === key));
+    edition.languages?.some((entry) => entry.key === key),
+  );
   const others = entries.filter((edition) => !local.includes(edition));
-  const covers = (list) => list.flatMap((edition) => edition.covers ?? [])
-    .filter((id) => id > 0).slice(0, 4).flatMap(openLibrary);
-  const isbns = (list) => list.flatMap((edition) => edition.isbn_13 ?? [])
-    .slice(0, 2).flatMap(isbnCovers);
-  return [
-    covers(local),
-    [`https://covers.openlibrary.org/w/olid/OL${work}W-L.jpg?default=false`],
-    [...isbns(local), ...covers(others)],
-    isbns(others),
-  ];
+  return [local, others].flatMap((editions) => {
+    const covers = editions.flatMap((edition) => edition.covers ?? []);
+    const isbns = editions.flatMap((edition) => edition.isbn_13 ?? []);
+    const chosen = covers.filter((id) => id > 0).slice(0, 4);
+    return [chosen.flatMap(openLibrary), isbns.slice(0, 2).flatMap(byIsbn)];
+  });
 }
 
 async function bookCover(env, work, language) {
   const known = await lookup(env, work, language);
-  const editions = known?.cover ? null : editionCandidates(work, language);
-  const byIsbn = known?.isbns.flatMap(isbnCovers);
-  const found = await first([known?.cover && catalogueCover(known.cover), byIsbn]);
-  return found ?? first(await (editions ?? editionCandidates(work, language)));
+  const sources = known
+    ? [catalogueCover(known.cover), known.isbns.flatMap(byIsbn)]
+    : await editionSources(work, language);
+  return sources ? firstImage(env, sources) : UNAVAILABLE;
 }
 
-const authorPhoto = (author) =>
-  first([[`https://covers.openlibrary.org/a/olid/OL${author}A-L.jpg?default=false`]]);
+async function authorPhoto(env, author) {
+  if (author >= SYNTHETIC) return MISSING;
+  const url = `https://covers.openlibrary.org/a/olid/OL${author}A-L.jpg?default=false`;
+  return firstImage(env, [[url]]);
+}
 
 function route(env, url) {
   const book = url.pathname.match(/^(\/b\/\d+\/[a-z]{2}\/)(\d+)\.avif$/);
   const author = url.pathname.match(/^(\/a\/\d+\/)(\d+)\.avif$/);
-  const [match, widths] = book ? [book, BOOK_WIDTHS] : [author, AUTHOR_WIDTHS];
-  if (!match || !widths.includes(+match[2])) return null;
+  const [match, shape] = book ? [book, BOOK] : [author, AUTHOR];
+  if (!match || !shape.widths.includes(+match[2])) return null;
   const [, number, language] = match[1].split("/").filter(Boolean);
   const source = book
     ? () => bookCover(env, +number, language)
-    : () => authorPhoto(+number);
-  const sizes = widths.map((width) => ({
-    width,
-    url: `${url.origin}${match[1]}${width}.avif`,
-  }));
-  return { width: +match[2], sizes, source };
+    : () => authorPhoto(env, +number);
+  return { shape, source, width: +match[2], base: url.origin + match[1] };
+}
+
+// A size hardly smaller than the one before is not made, both share the larger.
+function encodedWidths({ widths, ratio }, { width, height }) {
+  const encoded = [];
+  for (const wanted of widths.toReversed()) {
+    const covering = Math.max(wanted, Math.round((wanted * ratio * width) / height));
+    const scaled = Math.min(covering, width);
+    const larger = encoded[0];
+    encoded.unshift(larger < scaled * MIN_GROWTH ? larger : scaled);
+  }
+  return encoded;
 }
 
 async function avif(env, bytes, width) {
-  const size = await env.IMAGES.info(new Response(bytes).body);
-  const covering = Math.max(width, Math.round((width * 1.5 * size.width) / size.height));
   const image = await env.IMAGES.input(new Response(bytes).body)
-    .transform({ width: Math.min(covering, size.width) })
-    .output({ format: "image/avif", quality: width <= 200 ? 62 : 56 });
-  const encoded = await image.response().arrayBuffer();
-  if (encoded.byteLength < MIN_AVIF_BYTES) return null;
-  return new Response(encoded, {
-    headers: { "Content-Type": "image/avif", "Cache-Control": FOUND },
-  });
+    .transform({ width })
+    .output({ format: "image/avif", quality: width <= 200 ? 56 : 50 });
+  return image.response().arrayBuffer();
 }
 
-async function render(env, context, target) {
-  const bytes = await target.source();
-  const store = async ({ width, url }) => {
-    const encoded = bytes && (await avif(env, bytes, width));
-    const response = encoded ||
-      new Response(null, { status: 404, headers: { "Cache-Control": MISSING } });
-    context.waitUntil(caches.default.put(url, response.clone()));
-    return response;
-  };
-  const others = target.sizes.filter(({ width }) => width !== target.width);
-  context.waitUntil(Promise.all(others.map(store)));
-  return store(target.sizes.find(({ width }) => width === target.width));
+async function encode(env, image, shape) {
+  const widths = encodedWidths(shape, image);
+  const encoding = new Map();
+  for (const width of new Set(widths)) {
+    encoding.set(width, avif(env, image.bytes, width));
+  }
+  const images = await Promise.all(widths.map((width) => encoding.get(width)));
+  return images[0].byteLength < MIN_AVIF_BYTES ? null : images;
+}
+
+const failed = ({ status, cache }) =>
+  new Response(null, { status, headers: { "Cache-Control": cache } });
+
+const later = () =>
+  new Response(null, {
+    status: 503,
+    headers: { "Retry-After": "2", "Cache-Control": "no-store" },
+  });
+
+// The stored failure keeps a source that is down from being asked for a while.
+const answer = (stored) => (stored.status === UNAVAILABLE.status ? later() : stored);
+
+// Every size is made at once, so all show the same picture.
+async function responses(env, { shape, source }) {
+  const image = await source();
+  const images = image.bytes && (await encode(env, image, shape));
+  if (!images) return shape.widths.map(() => failed(image.bytes ? MISSING : image));
+  const headers = { "Content-Type": "image/avif", "Cache-Control": FOUND };
+  return images.map((encoded) => new Response(encoded, { headers }));
+}
+
+async function create(env, target) {
+  const { widths } = target.shape;
+  const created = await responses(env, target).catch((error) => {
+    console.error("Creating a cover failed:", error);
+    return widths.map(() => failed(UNAVAILABLE));
+  });
+  const wanted = answer(created[widths.indexOf(target.width)].clone());
+  const storing = created.map((response, index) =>
+    caches.default.put(`${target.base}${widths[index]}.avif`, response),
+  );
+  await Promise.all(storing);
+  return wanted;
 }
 
 async function isAllowed(request, key) {
   if (!key) return true;
   const given = request.headers.get("Authorization") ?? "";
   const hashes = [given, `Bearer ${key}`].map((text) =>
-    sha256(new TextEncoder().encode(text)));
+    sha256(new TextEncoder().encode(text)),
+  );
   const [sent, expected] = await Promise.all(hashes);
   return sent === expected;
 }
 
-const unauthorized = () => new Response(null, {
-  status: 401,
-  headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
-});
+const unauthorized = () =>
+  new Response(null, {
+    status: 401,
+    headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" },
+  });
 
 export default {
   async fetch(request, env, context) {
@@ -235,6 +315,10 @@ export default {
     if (!target) return new Response(null, { status: 404 });
     const key = url.origin + url.pathname;
     const cached = await caches.default.match(key);
-    return cached ?? render(env, context, target);
+    if (cached) return answer(cached);
+
+    const creating = create(env, target);
+    context.waitUntil(creating);
+    return Promise.race([creating, delay(ANSWER_WAIT).then(later)]);
   },
 };
