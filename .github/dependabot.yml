@@ -11,7 +11,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: cargo
-    directory: /
+    directory: /lookup
     schedule:
       interval: monthly
     cooldown:
