@@ -105,6 +105,8 @@ python3 test/bench.py <address> <samples.tsv> 320
 [privately](.github/SECURITY.md). What changed is in the
 [changelog](.github/CHANGELOG.md).
 
+The code is mirrored daily on [Codeberg](https://codeberg.org/shelf-books/covers).
+
 ## License
 
 [MIT](LICENSE)
